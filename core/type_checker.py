@@ -70,6 +70,8 @@ BUILTIN_SIGS = {
     'sprintf': ('int', [('buf', '*char'), ('fmt', '*char')]),
     'scanf': ('int', [('fmt', '*char')]),
     'puts': ('int', [('s', '*char')]),
+    '_kbhit': ('int', []),
+    '_getch': ('int', []),
 }
 
 class SymbolTable:

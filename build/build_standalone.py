@@ -237,8 +237,14 @@ class StaticMemoryAnalyzer:
         return ast
 
     def analyze_func(self, func):
-        states = {} 
+        states = {}
         aliases = {}
+        defer_scopes = [[]]
+
+        def unwrap_expr(expr):
+            while expr is not None and expr.__class__.__name__ == 'CastExpr':
+                expr = expr.expr
+            return expr
 
         def get_root_alias(name):
             seen = set()
@@ -249,6 +255,7 @@ class StaticMemoryAnalyzer:
 
         def get_target_name(expr):
             if isinstance(expr, str): return expr
+            expr = unwrap_expr(expr)
             if not expr: return None
             cname = expr.__class__.__name__
             if cname == 'Variable': return expr.name
@@ -256,6 +263,49 @@ class StaticMemoryAnalyzer:
                 obj = get_target_name(expr.obj)
                 return f"{obj}.{expr.field}" if obj else None
             return None
+
+        def check_ptr_deref(ptr_expr, node, label=None):
+            base_name = get_target_name(ptr_expr)
+            if base_name:
+                root = get_root_alias(base_name)
+                st = states.get(root)
+                disp = label or base_name
+                if st == 'NULL':
+                    self.report(f"NPE (Null Pointer Exception): Attempt to dereference '{disp}' which is NULL.", node)
+                elif st == 'FREED':
+                    self.report(f"Use-After-Free: Dereferencing freed pointer '{disp}'.", node)
+
+        def unwind_defers(target_depth):
+            for scope in reversed(defer_scopes[target_depth:]):
+                for d_body in reversed(scope):
+                    for s in d_body:
+                        visit_stmt(s)
+
+        def stmt_terminates(stmts):
+            if not stmts: return False
+            last = stmts[-1]
+            cname = last.__class__.__name__
+            if cname in ('Return', 'BreakStmt', 'ContinueStmt'):
+                return True
+            if cname == 'IfStmt' and last.else_body:
+                return stmt_terminates(last.then_body) and stmt_terminates(last.else_body)
+            return False
+
+        def merge_states(s1, s2):
+            merged = {}
+            for k in set(s1.keys()) | set(s2.keys()):
+                v1, v2 = s1.get(k), s2.get(k)
+                if v1 == v2:
+                    merged[k] = v1
+                elif 'ALLOCATED' in (v1, v2):
+                    merged[k] = 'ALLOCATED'
+                elif 'BUMPED' in (v1, v2):
+                    merged[k] = 'BUMPED'
+                elif v1 is not None and v2 is None:
+                    merged[k] = v1
+                elif v2 is not None and v1 is None:
+                    merged[k] = v2
+            return merged
 
         def visit_expr(expr):
             if not expr: return
@@ -268,15 +318,10 @@ class StaticMemoryAnalyzer:
                     self.report(f"Use-After-Free: Variable '{expr.name}' used after being freed.", expr)
             
             elif cname in ('FieldAccess', 'Dereference'):
-                base_name = get_target_name(expr.obj if cname == 'FieldAccess' else expr.ptr)
-                if base_name:
-                    root = get_root_alias(base_name)
-                    if states.get(root) == 'NULL':
-                        self.report(f"NPE (Null Pointer Exception): Attempt to dereference '{base_name}' which is NULL.", expr)
-                    elif states.get(root) == 'FREED':
-                        self.report(f"Use-After-Free: Dereferencing freed pointer '{base_name}'.", expr)
-                if cname == 'FieldAccess': visit_expr(expr.obj)
-                else: visit_expr(expr.ptr)
+                ptr_sub = expr.obj if cname == 'FieldAccess' else expr.ptr
+                check_ptr_deref(ptr_sub, expr)
+                if unwrap_expr(ptr_sub).__class__.__name__ != 'Variable':
+                    visit_expr(ptr_sub)
 
             elif cname == 'Call':
                 fname = expr.func_name if isinstance(expr.func_name, str) else getattr(expr.func_name, 'name', '')
@@ -299,64 +344,131 @@ class StaticMemoryAnalyzer:
                 if hasattr(expr, 'value'): visit_expr(expr.value)
                 if hasattr(expr, 'target') and cname == 'WalrusExpr': visit_expr(expr.target)
             elif cname == 'ArrayAccess':
-                visit_expr(expr.arr)
+                check_ptr_deref(expr.arr, expr)
+                if unwrap_expr(expr.arr).__class__.__name__ != 'Variable':
+                    visit_expr(expr.arr)
                 visit_expr(expr.index)
             elif cname in ('AddressOf', 'SizeOf', 'CastExpr'):
                 if hasattr(expr, 'expr'): visit_expr(expr.expr)
 
         def visit_stmt(stmt):
+            nonlocal states, aliases
             if not stmt: return
             cname = stmt.__class__.__name__
             
             if cname == 'Assign':
+                if not isinstance(stmt.target, str) and getattr(stmt.target, '__class__', None).__name__ != 'Variable':
+                    visit_expr(stmt.target)
+                visit_expr(stmt.value)
+
                 t_name = get_target_name(stmt.target)
-                val_cname = stmt.value.__class__.__name__ if stmt.value else None
+                raw_val = unwrap_expr(stmt.value)
+                val_cname = raw_val.__class__.__name__ if raw_val is not None else None
                 
                 if t_name:
-                    root = get_root_alias(t_name)
-                    if val_cname == 'Literal' and stmt.value.value == 0:
-                        states[root] = 'NULL'
-                    elif val_cname == 'CastExpr' and stmt.value.expr.__class__.__name__ == 'Literal' and stmt.value.expr.value == 0:
-                        states[root] = 'NULL'
-                    elif val_cname == 'Call':
-                        fname = stmt.value.func_name if isinstance(stmt.value.func_name, str) else getattr(stmt.value.func_name, 'name', '')
-                        if fname == 'malloc':
+                    if val_cname == 'Variable':
+                        if states.get(get_root_alias(t_name)) == 'ALLOCATED' and get_root_alias(t_name) != get_root_alias(raw_val.name):
+                            self.report(f"Memory Leak: '{t_name}' reassigned without freeing previous allocation.", stmt)
+                        aliases[t_name] = raw_val.name
+                    else:
+                        if t_name in aliases:
+                            del aliases[t_name]
+                        root = get_root_alias(t_name)
+                        if val_cname == 'Literal' and raw_val.value == 0:
                             if states.get(root) == 'ALLOCATED':
-                                self.report(f"Memory Leak: '{t_name}' reassigned to a new malloc without freeing.", stmt)
-                            states[root] = 'ALLOCATED'
-                        elif fname == 'bump':
-                            states[root] = 'BUMPED'
-                    elif val_cname == 'Variable':
-                        aliases[t_name] = stmt.value.name
-                        
-                visit_expr(stmt.value)
+                                self.report(f"Memory Leak: '{t_name}' overwritten with NULL without freeing.", stmt)
+                            states[root] = 'NULL'
+                        elif val_cname == 'Call':
+                            fname = raw_val.func_name if isinstance(raw_val.func_name, str) else getattr(raw_val.func_name, 'name', '')
+                            if fname == 'malloc':
+                                if states.get(root) == 'ALLOCATED':
+                                    self.report(f"Memory Leak: '{t_name}' reassigned to a new malloc without freeing.", stmt)
+                                states[root] = 'ALLOCATED'
+                            elif fname == 'bump':
+                                if states.get(root) == 'ALLOCATED':
+                                    self.report(f"Memory Leak: '{t_name}' reassigned to bump() without freeing previous malloc.", stmt)
+                                states[root] = 'BUMPED'
                     
             elif cname == 'Call': visit_expr(stmt)
             elif cname == 'Return':
                 visit_expr(stmt.value)
-                ret_name = get_root_alias(get_target_name(stmt.value)) if stmt.value else None
+                ret_target = get_target_name(stmt.value) if stmt.value else None
+                ret_name = get_root_alias(ret_target) if ret_target else None
+                unwind_defers(0)
                 for var, state in states.items():
                     if state == 'ALLOCATED' and var != ret_name:
                         self.report(f"Memory Leak: '{var}' is malloc'd but not freed before return.", stmt)
             elif cname == 'IfStmt':
                 visit_expr(stmt.condition)
+                base_states, base_aliases = states.copy(), aliases.copy()
+
+                states, aliases = base_states.copy(), base_aliases.copy()
+                defer_scopes.append([])
                 for s in (stmt.then_body or []): visit_stmt(s)
-                for s in (stmt.else_body or []): visit_stmt(s)
+                then_term = stmt_terminates(stmt.then_body)
+                if not then_term:
+                    unwind_defers(len(defer_scopes) - 1)
+                defer_scopes.pop()
+                then_states, then_aliases = states, aliases
+
+                states, aliases = base_states.copy(), base_aliases.copy()
+                else_term = False
+                if stmt.else_body:
+                    defer_scopes.append([])
+                    for s in stmt.else_body: visit_stmt(s)
+                    else_term = stmt_terminates(stmt.else_body)
+                    if not else_term:
+                        unwind_defers(len(defer_scopes) - 1)
+                    defer_scopes.pop()
+                else_states, else_aliases = states, aliases
+
+                if then_term and not else_term:
+                    states, aliases = else_states, else_aliases
+                elif else_term and not then_term:
+                    states, aliases = then_states, then_aliases
+                elif then_term and else_term:
+                    states, aliases = {}, {}
+                else:
+                    states = merge_states(then_states, else_states)
+                    aliases = {k: v for k, v in then_aliases.items() if else_aliases.get(k) == v}
             elif cname in ('WhileLoop', 'ForLoop'):
                 if hasattr(stmt, 'condition'): visit_expr(stmt.condition)
                 if hasattr(stmt, 'init'): visit_stmt(stmt.init)
                 if hasattr(stmt, 'iter_expr'): visit_expr(stmt.iter_expr)
+                defer_scopes.append([])
                 for s in (stmt.body or []): visit_stmt(s)
+                if not stmt_terminates(stmt.body):
+                    unwind_defers(len(defer_scopes) - 1)
+                defer_scopes.pop()
             elif cname == 'MatchStmt':
                 visit_expr(stmt.expr)
+                base_states, base_aliases = states.copy(), aliases.copy()
+                merged_acc = None
                 for case in stmt.cases:
+                    states, aliases = base_states.copy(), base_aliases.copy()
+                    defer_scopes.append([])
                     for s in case.body: visit_stmt(s)
+                    c_term = stmt_terminates(case.body)
+                    if not c_term:
+                        unwind_defers(len(defer_scopes) - 1)
+                        merged_acc = states.copy() if merged_acc is None else merge_states(merged_acc, states)
+                    defer_scopes.pop()
+                states = merged_acc if merged_acc is not None else base_states
+                aliases = base_aliases
             elif cname == 'DeferStmt':
-                for s in stmt.body: visit_stmt(s)
+                if defer_scopes:
+                    defer_scopes[-1].append(stmt.body or [])
+            else: #JUST DO IT!!!!!      
+                visit_expr(stmt)
 
         if func.body:
             for stmt in func.body:
                 visit_stmt(stmt)
+            if not stmt_terminates(func.body):
+                unwind_defers(0)
+                for var, state in states.items():
+                    if state == 'ALLOCATED':
+                        self.report(f"Memory Leak: '{var}' is malloc'd but not freed before function exit.", func)
 
 class CBLCodeEmitter:
     def __init__(self, target: str = "windows", module_name: str = "cblerr_module", source_filename: str = "", link_mode: Optional[str] = None, is_gui_app: bool = False, use_libc: bool = False):
@@ -393,7 +505,8 @@ class CBLCodeEmitter:
         self.win_msvcrt_registry = {
             "printf": ("int", "(const char*, ...)"),
             "sprintf": ("int", "(char*, const char*, ...)"), "puts": ("int", "(const char*)"),
-            "scanf": ("int", "(const char*, ...)")
+            "scanf": ("int", "(const char*, ...)"),
+            "_kbhit": ("int", "(void)"), "_getch": ("int", "(void)")
         }
 
     def emit_line(self, line: str = ""):
@@ -485,7 +598,12 @@ class CBLCodeEmitter:
         
         for imp in getattr(program, 'imports', []):
             if imp.__class__.__name__ == 'ImportStmt':
+                stem = Path(imp.module_name).stem
                 self.imported_modules.add(imp.module_name)
+                self.imported_modules.add(stem)
+                imp_alias = getattr(imp, 'alias', None) or (imp.items if isinstance(getattr(imp, 'items', None), str) else None)
+                if imp_alias:
+                    self.imported_modules.add(imp_alias)
                 
         self._collect_dependencies(program)
         
@@ -521,6 +639,18 @@ class CBLCodeEmitter:
         runtime_provided.update({'sin', 'cos', 'tan', 'pow', 'sqrt', 'asin', 'acos', 'atan', 'atan2', 'log', 'exp', 'floor', 'ceil', 'fmod', 'abs', 'fabs'})
         runtime_provided.update({'memset', 'memcpy', 'memmove', 'memcmp', 'strcmp', 'strlen', 'strcpy', 'strcat', 'strchr', 'strstr', 'atoi', 'itoa', 'isdigit', 'isalpha', 'isspace', 'toupper', 'tolower'})
         runtime_provided.add("wasm_print")
+        if self.use_libc:
+            runtime_provided.update({
+                'printf', 'sprintf', 'snprintf', 'vprintf', 'fprintf', 'scanf', 'fscanf',
+                'puts', 'putchar', 'getchar', 'fopen', 'fclose', 'fread', 'fwrite',
+                'fseek', 'ftell', 'rewind', 'fflush', 'remove', 'rename', 'tmpfile',
+                'calloc', 'realloc', 'exit', 'abort', 'getenv', 'system', 'qsort',
+                'bsearch', 'atexit', 'memchr', 'strncpy', 'strncat', 'strncmp',
+                'strrchr', 'strtok', 'atof', 'strtol', 'strtod', 'difftime', 'mktime',
+                '_kbhit', '_getch'
+            })
+        elif self.target in ('linux', 'wasm'):
+            runtime_provided.update({'printf', 'sprintf', 'puts'})
 
         if program.functions:
             for func_def in program.functions:
@@ -555,6 +685,7 @@ class CBLCodeEmitter:
             self.emit_line("#include <time.h>")
             self.emit_line("#include <ctype.h>")
             self.emit_line("#if defined(_WIN32)")
+            self.emit_line("#include <conio.h>")
             self.emit_line("extern int __stdcall SetConsoleOutputCP(unsigned int);")
             self.emit_line("#endif")
         else:
@@ -633,6 +764,12 @@ class CBLCodeEmitter:
                 self.emit_line("    return buf;")
                 self.emit_line("}")
                 self.emit_line("#define itoa cbl_itoa")
+
+            if 'clock' in self.used_externs and "clock" not in user_impls:
+                self.emit_line("#if !defined(_WIN32)")
+                self.emit_line("static inline int cbl_libc_clock_ms(void) { return (int)((int64_t)clock() * 1000LL / (int64_t)CLOCKS_PER_SEC); }")
+                self.emit_line("#define clock cbl_libc_clock_ms")
+                self.emit_line("#endif")
 
             self.emit_line("static inline void CblerrInitMsvcrt(void) {}")
             return
@@ -785,13 +922,15 @@ class CBLCodeEmitter:
             self.emit_line("#define CBL_SYS_WRITE 1")
             self.emit_line("#define CBL_SYS_MMAP 9")
             self.emit_line("#define CBL_SYS_MUNMAP 11")
+            self.emit_line("#define CBL_SYS_CLOCK_GETTIME 228")
             self.emit_line("#elif defined(__aarch64__)")
             self.emit_line("#define CBL_SYS_WRITE 64")
             self.emit_line("#define CBL_SYS_MMAP 222")
             self.emit_line("#define CBL_SYS_MUNMAP 215")
+            self.emit_line("#define CBL_SYS_CLOCK_GETTIME 113")
             self.emit_line("#endif")
 
-            if any(x in self.used_externs for x in ['print', 'Cblerr_print_string', 'Cblerr_print_fast', 'fprintf', 'sys_write']):
+            if any(x in self.used_externs for x in ['print', 'printf', 'puts', 'Cblerr_print_string', 'Cblerr_print_fast', 'fprintf', 'sys_write']):
                 if "sys_write" not in user_impls:
                     self.emit_line("static inline long sys_write(long fd, const void *buf, unsigned long count) {")
                     self.emit_line("#if defined(__x86_64__)")
@@ -809,6 +948,56 @@ class CBLCodeEmitter:
                     self.emit_line("    extern long write(int, const void*, unsigned long);")
                     self.emit_line("    return write((int)fd, buf, count);")
                     self.emit_line("#endif")
+                    self.emit_line("}")
+
+            if 'clock' in self.used_externs or 'time' in self.used_externs:
+                self.emit_line("typedef struct { long tv_sec; long tv_nsec; } cbl_timespec;")
+                self.emit_line("static inline long cbl_sys_clock_gettime(long clk_id, cbl_timespec *tp) {")
+                self.emit_line("#if defined(__x86_64__)")
+                self.emit_line("    long ret;")
+                self.emit_line('    __asm__ volatile ("syscall" : "=a"(ret) : "a"(CBL_SYS_CLOCK_GETTIME), "D"(clk_id), "S"(tp) : "rcx", "r11", "memory");')
+                self.emit_line("    return ret;")
+                self.emit_line("#elif defined(__aarch64__)")
+                self.emit_line('    register long x8 __asm__("x8") = CBL_SYS_CLOCK_GETTIME;')
+                self.emit_line('    register long x0 __asm__("x0") = clk_id;')
+                self.emit_line('    register long x1 __asm__("x1") = (long)tp;')
+                self.emit_line('    __asm__ volatile ("svc #0" : "=r"(x0) : "r"(x8), "r"(x0), "r"(x1) : "memory");')
+                self.emit_line("    return x0;")
+                self.emit_line("#else")
+                self.emit_line("    return -1;")
+                self.emit_line("#endif")
+                self.emit_line("}")
+                if 'clock' in self.used_externs and "clock" not in user_impls:
+                    self.emit_line("#define clock cbl_clock")
+                    self.emit_line("static int64_t cbl_linux_start_ms = -1;")
+                    self.emit_line("static inline int cbl_clock(void) {")
+                    self.emit_line("    cbl_timespec ts = {0, 0};")
+                    self.emit_line("    cbl_sys_clock_gettime(1, &ts);")
+                    self.emit_line("    int64_t now_ms = (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000L);")
+                    self.emit_line("    if (cbl_linux_start_ms < 0) cbl_linux_start_ms = now_ms;")
+                    self.emit_line("    return (int)(now_ms - cbl_linux_start_ms);")
+                    self.emit_line("}")
+                if 'time' in self.used_externs and "time" not in user_impls:
+                    self.emit_line("#define time cbl_time")
+                    self.emit_line("static inline int64_t cbl_time(void* dummy) {")
+                    self.emit_line("    (void)dummy;")
+                    self.emit_line("    cbl_timespec ts = {0, 0};")
+                    self.emit_line("    cbl_sys_clock_gettime(0, &ts);")
+                    self.emit_line("    return (int64_t)ts.tv_sec;")
+                    self.emit_line("}")
+
+            if 'rand' in self.used_externs or 'srand' in self.used_externs:
+                self.emit_line("static uint32_t cbl_rand_state = 2463534242U;")
+                if 'srand' in self.used_externs and "srand" not in user_impls:
+                    self.emit_line("#define srand cbl_srand")
+                    self.emit_line("static inline void cbl_srand(uint32_t seed) { cbl_rand_state = seed | 1U; }")
+                if 'rand' in self.used_externs and "rand" not in user_impls:
+                    self.emit_line("#define rand cbl_rand")
+                    self.emit_line("static inline int cbl_rand(void) {")
+                    self.emit_line("    uint32_t x = cbl_rand_state;")
+                    self.emit_line("    x ^= x << 13; x ^= x >> 17; x ^= x << 5;")
+                    self.emit_line("    cbl_rand_state = x;")
+                    self.emit_line("    return (int)(x & 0x7FFFFFFFU);")
                     self.emit_line("}")
 
             if any(x in self.used_externs for x in ['malloc', 'free', 'bump']):
@@ -950,9 +1139,22 @@ class CBLCodeEmitter:
                     self.emit_line("    cbl_free_list = block;")
                     self.emit_line("}")
             
-            if 'Cblerr_print_string' in self.used_externs or 'Cblerr_print_fast' in self.used_externs:
+            if 'Cblerr_print_string' in self.used_externs or 'Cblerr_print_fast' in self.used_externs or 'printf' in self.used_externs or 'puts' in self.used_externs:
                 if "wasm_print" not in all_user_funcs:
                     self.emit_line('__attribute__((import_module("env"), import_name("print"))) extern void wasm_print(const char* ptr, int32_t len);')
+            if 'rand' in self.used_externs or 'srand' in self.used_externs:
+                self.emit_line("static uint32_t cbl_rand_state = 2463534242U;")
+                if 'srand' in self.used_externs and "srand" not in user_impls:
+                    self.emit_line("#define srand cbl_srand")
+                    self.emit_line("static inline void cbl_srand(uint32_t seed) { cbl_rand_state = seed | 1U; }")
+                if 'rand' in self.used_externs and "rand" not in user_impls:
+                    self.emit_line("#define rand cbl_rand")
+                    self.emit_line("static inline int cbl_rand(void) {")
+                    self.emit_line("    uint32_t x = cbl_rand_state;")
+                    self.emit_line("    x ^= x << 13; x ^= x >> 17; x ^= x << 5;")
+                    self.emit_line("    cbl_rand_state = x;")
+                    self.emit_line("    return (int)(x & 0x7FFFFFFFU);")
+                    self.emit_line("}")
                     
             if 'Cblerr_print_string' in self.used_externs and "Cblerr_print_string" not in user_impls:
                 self.emit_line("static inline void Cblerr_print_string(string s) {")
@@ -1114,6 +1316,135 @@ class CBLCodeEmitter:
                 self.emit_line("static inline int cbl_tolower(int c) { return (c >= 'A' && c <= 'Z') ? c + 32 : c; }")
             self.emit_line()
 
+        if not self.use_libc:
+            if "memset" not in user_impls:
+                self.emit_line("__attribute__((weak)) void* memset(void *dest, int val, size_t count) {")
+                self.emit_line("    unsigned char *d = (unsigned char*)dest;")
+                self.emit_line("    unsigned char v = (unsigned char)val;")
+                self.emit_line("    while (count--) { *d++ = v; __asm__ volatile (\"\" ::: \"memory\"); }")
+                self.emit_line("    return dest;")
+                self.emit_line("}")
+            if "memcpy" not in user_impls:
+                self.emit_line("__attribute__((weak)) void* memcpy(void *dest, const void *src, size_t count) {")
+                self.emit_line("    unsigned char *d = (unsigned char*)dest;")
+                self.emit_line("    const unsigned char *s = (const unsigned char*)src;")
+                self.emit_line("    while (count--) { *d++ = *s++; __asm__ volatile (\"\" ::: \"memory\"); }")
+                self.emit_line("    return dest;")
+                self.emit_line("}")
+            if "memmove" not in user_impls:
+                self.emit_line("__attribute__((weak)) void* memmove(void *dest, const void *src, size_t count) {")
+                self.emit_line("    unsigned char *d = (unsigned char*)dest;")
+                self.emit_line("    const unsigned char *s = (const unsigned char*)src;")
+                self.emit_line("    if (d < s || d >= s + count) {")
+                self.emit_line("        while (count--) { *d++ = *s++; __asm__ volatile (\"\" ::: \"memory\"); }")
+                self.emit_line("    } else {")
+                self.emit_line("        d += count; s += count;")
+                self.emit_line("        while (count--) { *--d = *--s; __asm__ volatile (\"\" ::: \"memory\"); }")
+                self.emit_line("    }")
+                self.emit_line("    return dest;")
+                self.emit_line("}")
+            if "memcmp" not in user_impls:
+                self.emit_line("static inline int cbl_memcmp(const void *s1, const void *s2, size_t count) {")
+                self.emit_line("    const unsigned char *a = (const unsigned char*)s1;")
+                self.emit_line("    const unsigned char *b = (const unsigned char*)s2;")
+                self.emit_line("    while (count--) { if (*a != *b) return (int)*a - (int)*b; a++; b++; }")
+                self.emit_line("    return 0;")
+                self.emit_line("}")
+                self.emit_line("__attribute__((weak)) int memcmp(const void *s1, const void *s2, size_t count) { return cbl_memcmp(s1, s2, count); }")
+            if 'strlen' in self.used_externs or 'puts' in self.used_externs or 'printf' in self.used_externs or 'sprintf' in self.used_externs:
+                if "strlen" not in user_impls:
+                    self.emit_line("static inline size_t cbl_strlen(const char *s) { size_t n = 0; if (s) while (s[n]) n++; return n; }")
+                    self.emit_line("#define strlen cbl_strlen")
+            if 'strcmp' in self.used_externs and "strcmp" not in user_impls:
+                self.emit_line("static inline int cbl_strcmp(const char *a, const char *b) { while (*a && *a == *b) { a++; b++; } return (int)(unsigned char)*a - (int)(unsigned char)*b; }")
+                self.emit_line("#define strcmp cbl_strcmp")
+
+        if not self.use_libc and self.target in ("linux", "wasm") and any(f in self.used_externs for f in ("printf", "sprintf", "puts")):
+            if "puts" in self.used_externs and "puts" not in user_impls:
+                self.emit_line("#define puts cbl_puts")
+                self.emit_line("static inline int cbl_puts(const char *s) {")
+                self.emit_line("    if (!s) s = \"(null)\";")
+                self.emit_line("    size_t n = cbl_strlen(s);")
+                if self.target == "linux":
+                    self.emit_line("    sys_write(1, s, n);")
+                    self.emit_line("    sys_write(1, \"\\n\", 1);")
+                else:
+                    self.emit_line("    wasm_print(s, (int32_t)n);")
+                    self.emit_line("    wasm_print(\"\\n\", 1);")
+                self.emit_line("    return (int)(n + 1);")
+                self.emit_line("}")
+
+            if ("printf" in self.used_externs and "printf" not in user_impls) or ("sprintf" in self.used_externs and "sprintf" not in user_impls):
+                self.emit_line("static int cbl_vformat(char *out, size_t cap, const char *fmt, __builtin_va_list ap) {")
+                self.emit_line("    size_t pos = 0;")
+                self.emit_line("    #define CBL_PUTC(ch) do { if (pos + 1 < cap) out[pos] = (char)(ch); pos++; } while(0)")
+                self.emit_line("    while (fmt && *fmt) {")
+                self.emit_line("        if (*fmt != '%') { CBL_PUTC(*fmt++); continue; }")
+                self.emit_line("        fmt++;")
+                self.emit_line("        if (*fmt == '%') { CBL_PUTC(*fmt++); continue; }")
+                self.emit_line("        int prec = -1;")
+                self.emit_line("        if (*fmt == '.') { fmt++; if (*fmt == '*') { prec = __builtin_va_arg(ap, int); fmt++; } else { prec = 0; while (*fmt >= '0' && *fmt <= '9') prec = prec * 10 + (*fmt++ - '0'); } }")
+                self.emit_line("        int is_long = 0;")
+                self.emit_line("        while (*fmt == 'l' || *fmt == 'z') { is_long++; fmt++; }")
+                self.emit_line("        char sp = *fmt ? *fmt++ : 0;")
+                self.emit_line("        if (sp == 's') {")
+                self.emit_line("            const char *s = __builtin_va_arg(ap, const char*);")
+                self.emit_line("            if (!s) s = \"(null)\";")
+                self.emit_line("            int i = 0; while (s[i] && (prec < 0 || i < prec)) { CBL_PUTC(s[i]); i++; }")
+                self.emit_line("        } else if (sp == 'c') {")
+                self.emit_line("            CBL_PUTC(__builtin_va_arg(ap, int));")
+                self.emit_line("        } else if (sp == 'd' || sp == 'i' || sp == 'u' || sp == 'x' || sp == 'X' || sp == 'p') {")
+                self.emit_line("            uint64_t uval; int neg = 0; unsigned base = (sp == 'x' || sp == 'X' || sp == 'p') ? 16U : 10U;")
+                self.emit_line("            const char *digits = (sp == 'X') ? \"0123456789ABCDEF\" : \"0123456789abcdef\";")
+                self.emit_line("            if (sp == 'p') { uval = (uint64_t)(size_t)__builtin_va_arg(ap, void*); CBL_PUTC('0'); CBL_PUTC('x'); }")
+                self.emit_line("            else if (sp == 'd' || sp == 'i') {")
+                self.emit_line("                int64_t sv = (is_long >= 2) ? __builtin_va_arg(ap, long long) : (is_long == 1 ? __builtin_va_arg(ap, long) : __builtin_va_arg(ap, int));")
+                self.emit_line("                if (sv < 0) { neg = 1; uval = (uint64_t)(-(sv + 1)) + 1ULL; } else uval = (uint64_t)sv;")
+                self.emit_line("            } else {")
+                self.emit_line("                uval = (is_long >= 2) ? __builtin_va_arg(ap, unsigned long long) : (is_long == 1 ? __builtin_va_arg(ap, unsigned long) : __builtin_va_arg(ap, unsigned int));")
+                self.emit_line("            }")
+                self.emit_line("            if (neg) CBL_PUTC('-');")
+                self.emit_line("            char tmp[32]; int ti = 0;")
+                self.emit_line("            do { tmp[ti++] = digits[uval % base]; uval /= base; } while (uval);")
+                self.emit_line("            while (ti > 0) CBL_PUTC(tmp[--ti]);")
+                self.emit_line("        } else if (sp == 'f') {")
+                self.emit_line("            double dv = __builtin_va_arg(ap, double);")
+                self.emit_line("            if (dv < 0.0) { CBL_PUTC('-'); dv = -dv; }")
+                self.emit_line("            uint64_t ip = (uint64_t)dv;")
+                self.emit_line("            double rem = dv - (double)ip;")
+                self.emit_line("            char tmp[32]; int ti = 0;")
+                self.emit_line("            do { tmp[ti++] = (char)('0' + (ip % 10ULL)); ip /= 10ULL; } while (ip);")
+                self.emit_line("            while (ti > 0) CBL_PUTC(tmp[--ti]);")
+                self.emit_line("            int fp_digits = (prec >= 0) ? prec : 6;")
+                self.emit_line("            if (fp_digits > 0) { CBL_PUTC('.'); for (int k = 0; k < fp_digits; k++) { rem *= 10.0; int dg = (int)rem; CBL_PUTC('0' + dg); rem -= (double)dg; } }")
+                self.emit_line("        }")
+                self.emit_line("    }")
+                self.emit_line("    if (cap > 0) out[(pos < cap) ? pos : (cap - 1)] = '\\0';")
+                self.emit_line("    #undef CBL_PUTC")
+                self.emit_line("    return (int)pos;")
+                self.emit_line("}")
+                if "sprintf" in self.used_externs and "sprintf" not in user_impls:
+                    self.emit_line("#define sprintf cbl_sprintf")
+                    self.emit_line("static int cbl_sprintf(char *buf, const char *fmt, ...) {")
+                    self.emit_line("    __builtin_va_list ap; __builtin_va_start(ap, fmt);")
+                    self.emit_line("    int n = cbl_vformat(buf, (size_t)-1, fmt, ap);")
+                    self.emit_line("    __builtin_va_end(ap); return n;")
+                    self.emit_line("}")
+                if "printf" in self.used_externs and "printf" not in user_impls:
+                    self.emit_line("#define printf cbl_printf")
+                    self.emit_line("static int cbl_printf(const char *fmt, ...) {")
+                    self.emit_line("    char stack_buf[4096];")
+                    self.emit_line("    __builtin_va_list ap; __builtin_va_start(ap, fmt);")
+                    self.emit_line("    int n = cbl_vformat(stack_buf, sizeof(stack_buf), fmt, ap);")
+                    self.emit_line("    __builtin_va_end(ap);")
+                    self.emit_line("    size_t out_len = (n < (int)sizeof(stack_buf)) ? (size_t)n : (sizeof(stack_buf) - 1);")
+                    if self.target == "linux":
+                        self.emit_line("    sys_write(1, stack_buf, out_len);")
+                    else:
+                        self.emit_line("    wasm_print(stack_buf, (int32_t)out_len);")
+                    self.emit_line("    return n;")
+                    self.emit_line("}")
+
         if 'memcmp' in self.used_externs or 'strcmp' in self.used_externs or 'flux_string_eq' in self.used_externs:
             if "flux_string_eq" not in user_impls:
                 self.emit_line("static inline bool flux_string_eq(string a, string b) {")
@@ -1126,13 +1457,11 @@ class CBLCodeEmitter:
 
     def _emit_entry_point(self):
         has_globals = len(self.dynamic_globals) > 0
+        main_func = next((f for f in self.program.functions if f.name == 'main'), None)
+        main_returns_void = main_func and (main_func.return_type == 'void' or main_func.return_type is None)
         
         if has_globals:
-            if self.target == "linux" and self.link_mode != 'static':
-                self.emit_line("void __attribute__((constructor)) CblerrInitGlobals(void) {")
-            else:
-                self.emit_line("void CblerrInitGlobals(void) {")
-                
+            self.emit_line("void CblerrInitGlobals(void) {")
             for name, val_code in self.dynamic_globals:
                 self.emit_line(f"    {name} = {val_code};")
             self.emit_line("}")
@@ -1141,12 +1470,16 @@ class CBLCodeEmitter:
         if self.use_libc:
             self.emit_line("#undef main")
             self.emit_line("int main(int argc, char** argv) {")
+            self.emit_line("    (void)argc; (void)argv;")
             if has_globals: self.emit_line("    CblerrInitGlobals();")
             self.emit_line("#if defined(_WIN32)")
             self.emit_line("    SetConsoleOutputCP(65001);")
             self.emit_line("#endif")
-            self.emit_line("    cblerr_main();")
-            self.emit_line("    return 0;")
+            if main_returns_void:
+                self.emit_line("    cblerr_main();")
+                self.emit_line("    return 0;")
+            else:
+                self.emit_line("    return cblerr_main();")
             self.emit_line("}")
             self.emit_line()
             
@@ -1154,14 +1487,14 @@ class CBLCodeEmitter:
                 self.emit_line("#if defined(_WIN32)")
                 self.emit_line("int __stdcall WinMain(void* hInstance, void* hPrevInstance, char* lpCmdLine, int nCmdShow) {")
                 if has_globals: self.emit_line("    CblerrInitGlobals();")
-                self.emit_line("    cblerr_main();")
-                self.emit_line("    return 0;")
+                if main_returns_void:
+                    self.emit_line("    cblerr_main();")
+                    self.emit_line("    return 0;")
+                else:
+                    self.emit_line("    return cblerr_main();")
                 self.emit_line("}")
                 self.emit_line("#endif")
             return
-
-        main_func = next((f for f in self.program.functions if f.name == 'main'), None)
-        main_returns_void = main_func and (main_func.return_type == 'void' or main_func.return_type is None)
 
         if self.target == "windows":
             if self.is_dll:
@@ -1193,16 +1526,36 @@ class CBLCodeEmitter:
                 self.emit_line("void __stdcall mainCRTStartup(void) { WinMainCRTStartup(); }")
             
         elif self.target == "linux":
+            self.emit_line("#if defined(__x86_64__)")
             self.emit_line("void __attribute__((naked)) _start(void) {")
             self.emit_line("    __asm__ volatile (")
+            self.emit_line('        "xor %ebp, %ebp\\n"')
+            self.emit_line('        "and $-16, %rsp\\n"')
             if has_globals:
                 self.emit_line('        "call CblerrInitGlobals\\n"')
             self.emit_line('        "call main\\n"')
-            self.emit_line('        "mov %rax, %rdi\\n"')
+            if main_returns_void:
+                self.emit_line('        "xor %edi, %edi\\n"')
+            else:
+                self.emit_line('        "mov %rax, %rdi\\n"')
             self.emit_line('        "mov $60, %rax\\n"')
             self.emit_line('        "syscall\\n"')
             self.emit_line("    );")
             self.emit_line("}")
+            self.emit_line("#elif defined(__aarch64__)")
+            self.emit_line("void __attribute__((naked)) _start(void) {")
+            self.emit_line("    __asm__ volatile (")
+            self.emit_line('        "mov x29, #0\\n"')
+            if has_globals:
+                self.emit_line('        "bl CblerrInitGlobals\\n"')
+            self.emit_line('        "bl main\\n"')
+            if main_returns_void:
+                self.emit_line('        "mov x0, #0\\n"')
+            self.emit_line('        "mov x8, #93\\n"')
+            self.emit_line('        "svc #0\\n"')
+            self.emit_line("    );")
+            self.emit_line("}")
+            self.emit_line("#endif")
 
         elif self.target == "wasm":
             self.emit_line("__attribute__((export_name(\"_start\")))")
@@ -1375,6 +1728,9 @@ class CBLCodeEmitter:
         self.emit_line(f"{sig} {{")
         self.indent_level += 1
         self.current_function = func_def.name
+        self.current_function_def = func_def
+        if not hasattr(self, '_ret_temp_counter'):
+            self._ret_temp_counter = 0
         self.local_vars_stack.append({})
         self.defer_scopes.append([])
 
@@ -1436,9 +1792,24 @@ class CBLCodeEmitter:
         cname = stmt.__class__.__name__
 
         if cname == 'Return': 
-            self._emit_unwind_defers(0)
-            if stmt.value: self.emit_line(f"return {self._generate_expression(stmt.value)};")
-            else: self.emit_line("return;")
+            has_active_defers = any(bool(s) for s in self.defer_scopes)
+            fdef = getattr(self, 'current_function_def', None)
+            ret_type_raw = getattr(fdef, 'return_type', None) if fdef else None
+            ret_c_type = self._get_c_type(ret_type_raw) if ret_type_raw else "int32_t"
+            if stmt.value and has_active_defers and stmt.value.__class__.__name__ != 'Literal' and ret_c_type != "void":
+                val_expr = self._generate_expression(stmt.value)
+                tmp_ret = f"__cbl_ret_{self._ret_temp_counter}"
+                self._ret_temp_counter += 1
+                if isinstance(ret_type_raw, str) and ret_type_raw.startswith('*fn('):
+                    self.emit_line(f"{self._get_c_declaration(ret_type_raw, tmp_ret)} = {val_expr};")
+                else:
+                    self.emit_line(f"{ret_c_type} {tmp_ret} = {val_expr};")
+                self._emit_unwind_defers(0)
+                self.emit_line(f"return {tmp_ret};")
+            else:
+                self._emit_unwind_defers(0)
+                if stmt.value: self.emit_line(f"return {self._generate_expression(stmt.value)};")
+                else: self.emit_line("return;")
         elif cname == 'Assign':
             target_str = self._generate_expression(stmt.target) if not isinstance(stmt.target, str) else stmt.target
             value_str = self._generate_expression(stmt.value) if getattr(stmt, 'value', None) is not None else None
@@ -1716,7 +2087,8 @@ class CBLCodeEmitter:
             
             if expr.obj.__class__.__name__ == 'Variable' and expr.obj.name in getattr(self, 'imported_modules', set()):
                 if not self._get_local_c_type(expr.obj.name):
-                    return f"{expr.obj.name}____{expr.field}"
+                    mod_prefix = re.sub(r'[^a-zA-Z0-9_]', '_', Path(expr.obj.name).stem)
+                    return f"{mod_prefix}__{expr.field}"
             
             use_arrow = False
             if isinstance(obj_type, str) and (obj_type.startswith('*') or obj_type.startswith('ptr<')):
@@ -1985,9 +2357,9 @@ class StandaloneCompiler:
                 if not self.use_libc:
                     flags.append('-nostdlib')
             else:
-                flags.extend(['-Wl,--hash-style=sysv'])
+                flags.extend(['-Wl,--hash-style=sysv', '-Wl,--build-id=none'])
                 if not self.use_libc:
-                    flags.extend(['-lc', '-lm', '-lgcc'])
+                    flags.extend(['-nostartfiles', '-nodefaultlibs', '-lgcc'])
                 else:
                     flags.extend(['-lm'])
             
@@ -2134,8 +2506,13 @@ class StandaloneCompiler:
                 
                 if hasattr(self, 'logger') and self.logger:
                     ans = self.logger.prompt("\nDo you want to continue compilation despite type errors? [y/N]: ")
+                elif hasattr(sys.stdin, 'isatty') and sys.stdin.isatty():
+                    try:
+                        ans = input("\n\033[1;33mDo you want to continue compilation despite type errors? [y/N]: \033[0m").strip().lower()
+                    except EOFError:
+                        ans = 'n'
                 else:
-                    ans = input("\n\033[1;33mDo you want to continue compilation despite type errors? [y/N]: \033[0m").strip().lower()
+                    ans = 'n'
                     
                 if ans not in ('y', 'yes'):
                     return False
@@ -2164,6 +2541,14 @@ class StandaloneCompiler:
             c_code = generator.generate(ast)
 
             with open(self.c_file, 'w', encoding='utf-8') as f: f.write(c_code)
+            if self.keep_c or os.getenv('CBLERR_KEEP_C', '0') == '1':
+                saved_c = self.output_exe.with_suffix('.c')
+                try:
+                    with open(saved_c, 'w', encoding='utf-8') as sf:
+                        sf.write(c_code)
+                    self.log(f"  [+] Saved C code: {saved_c}")
+                except Exception:
+                    pass
             self.log(f"  Generated {len(c_code)} bytes of C code.")
 
             if self.gen_header:
@@ -2393,8 +2778,11 @@ class StandaloneCompiler:
             
             if self.target == 'linux':
                 cmd.append('--target=x86_64-linux-gnu')
-                if (bare_metal or platform.system() == 'Windows') and not self.use_libc:
-                    cmd.extend(['-ffreestanding', '-nostdlib', '-nostartfiles'])
+                if not self.use_libc:
+                    if bare_metal or platform.system() == 'Windows':
+                        cmd.extend(['-ffreestanding', '-nostdlib', '-nostartfiles'])
+                    else:
+                        cmd.extend(['-ffreestanding', '-nostartfiles'])
                 if platform.system() == 'Windows':
                     cmd.append('-fuse-ld=lld')
             elif self.target == 'wasm':

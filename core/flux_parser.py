@@ -145,7 +145,12 @@ class Parser:
             self.debugger.log_warning("Expected name or string after import")
             module_name = token.value if getattr(token, 'value', None) is not None else ''
             self.advance()
-        return ImportStmt(module_name, None)
+        alias = None
+        if self.current_token() and self.current_token().type == TokenType.AS:
+            self.advance()
+            alias_tok = self.expect(TokenType.NAME, "Expected alias name after 'as'")
+            alias = alias_tok.value if alias_tok else None
+        return ImportStmt(module_name, alias)
 
     def parse_from_import(self):
         self.expect(TokenType.FROM, "Expected 'from'")
@@ -271,6 +276,19 @@ class Parser:
         self.expect(TokenType.DEF, "Expected 'def'")
         name = self.expect(TokenType.NAME, "Expected function name").value
 
+        type_params: list[str] = []
+        if self.current_token() and self.current_token().type == TokenType.LT:
+            self.advance()
+            while self.current_token() and self.current_token().type != TokenType.GT:
+                tp = self.expect(TokenType.NAME, "Expected generic type parameter name")
+                if tp and tp.value:
+                    type_params.append(tp.value)
+                if self.current_token() and self.current_token().type == TokenType.COMMA:
+                    self.advance()
+                    continue
+                break
+            self.expect(TokenType.GT, "Expected '>' after generic type parameters")
+
         self.expect(TokenType.LPAREN, "Expected '('")
         params: list[tuple[str, Any]] = []
         is_vararg = False
@@ -297,7 +315,10 @@ class Parser:
 
         if is_extern:
             self.skip_newlines()
-            return FunctionDef(name, params, return_type, [], is_extern=True, decorators=decorators, is_vararg=is_vararg, line=start_line)
+            fdef = FunctionDef(name, params, return_type, [], is_extern=True, decorators=decorators, is_vararg=is_vararg, line=start_line)
+            if type_params:
+                setattr(fdef, 'type_params', type_params)
+            return fdef
 
         self.expect(TokenType.COLON, "Expected ':' after function signature")
         self.skip_newlines()
@@ -317,13 +338,28 @@ class Parser:
             stmt = self.parse_statement()
             if stmt: body.append(stmt)
 
-        return FunctionDef(name, params, return_type, body, is_extern=False, decorators=decorators, is_vararg=is_vararg, line=start_line)
+        fdef = FunctionDef(name, params, return_type, body, is_extern=False, decorators=decorators, is_vararg=is_vararg, line=start_line)
+        if type_params:
+            setattr(fdef, 'type_params', type_params)
+        return fdef
 
     def parse_struct_def(self, decorators: list[Decorator] | None = None) -> StructDef:
         token = self.current_token()
         start_line = token.line if token else 0
         self.expect(TokenType.STRUCT, "Expected 'struct'")
         name = self.expect(TokenType.NAME, "Expected struct name").value
+        type_params: list[str] = []
+        if self.current_token() and self.current_token().type == TokenType.LT:
+            self.advance()
+            while self.current_token() and self.current_token().type != TokenType.GT:
+                tp = self.expect(TokenType.NAME, "Expected generic type parameter name")
+                if tp and tp.value:
+                    type_params.append(tp.value)
+                if self.current_token() and self.current_token().type == TokenType.COMMA:
+                    self.advance()
+                    continue
+                break
+            self.expect(TokenType.GT, "Expected '>' after struct generic type parameters")
         self.expect(TokenType.COLON, "Expected ':' after struct name")
         self.skip_newlines()
         if self.current_token() and self.current_token().type == TokenType.INDENT:
@@ -341,7 +377,10 @@ class Parser:
             fields.append((fname, ftype))
         if self.current_token() and self.current_token().type == TokenType.DEDENT:
             self.advance()
-        return StructDef(name, fields, decorators=decorators, line=start_line)
+        sdef = StructDef(name, fields, decorators=decorators, line=start_line)
+        if type_params:
+            setattr(sdef, 'type_params', type_params)
+        return sdef
 
     def parse_enum_def(self) -> EnumDef:
         token = self.current_token()
@@ -807,31 +846,38 @@ class Parser:
             name = token.value
             self.advance()
 
-            type_args = None
-            if self.current_token() and self.current_token().type == TokenType.LT:
-                saved_pos = self.pos
-                try:
-                    self.advance()
-                    args: list[Any] = []
-                    while True:
-                        args.append(self.parse_type())
-                        if self.current_token() and self.current_token().type == TokenType.COMMA:
-                            self.advance()
-                            continue
-                        break
-                    if self.current_token() and self.current_token().type == TokenType.GT:
-                        self.advance()
-                        type_args = args
-                    else:
-                        self.pos = saved_pos
-                except SyntaxError:
-                    self.pos = saved_pos
-
-            if self.current_token() and self.current_token().type == TokenType.LPAREN:
-                expr = self.parse_call(Variable(name, line=token.line), type_args)
-                expr.line = token.line
+            if name in ('true', 'True'):
+                expr = Literal(True, 'bool', line=token.line)
+            elif name in ('false', 'False'):
+                expr = Literal(False, 'bool', line=token.line)
+            elif name in ('null', 'NULL'):
+                expr = CastExpr(Literal(0, 'int', line=token.line), '*void', line=token.line)
             else:
-                expr = Variable(name, line=token.line)
+                type_args = None
+                if self.current_token() and self.current_token().type == TokenType.LT:
+                    saved_pos = self.pos
+                    try:
+                        self.advance()
+                        args: list[Any] = []
+                        while True:
+                            args.append(self.parse_type())
+                            if self.current_token() and self.current_token().type == TokenType.COMMA:
+                                self.advance()
+                                continue
+                            break
+                        if self.current_token() and self.current_token().type == TokenType.GT:
+                            self.advance()
+                            type_args = args
+                        else:
+                            self.pos = saved_pos
+                    except SyntaxError:
+                        self.pos = saved_pos
+
+                if self.current_token() and self.current_token().type == TokenType.LPAREN:
+                    expr = self.parse_call(Variable(name, line=token.line), type_args)
+                    expr.line = token.line
+                else:
+                    expr = Variable(name, line=token.line)
 
         elif token.type == TokenType.LPAREN:
             self.advance()
@@ -869,6 +915,25 @@ class Parser:
                 self.advance()
                 fld = self.expect(TokenType.NAME, "Expected field name").value
                 expr = FieldAccess(expr, fld, line=expr.line)
+                if self.current_token() and self.current_token().type == TokenType.LT:
+                    saved_pos = self.pos
+                    try:
+                        self.advance()
+                        t_args: list[Any] = []
+                        while True:
+                            t_args.append(self.parse_type())
+                            if self.current_token() and self.current_token().type == TokenType.COMMA:
+                                self.advance()
+                                continue
+                            break
+                        if self.current_token() and self.current_token().type == TokenType.GT:
+                            self.advance()
+                            if self.current_token() and self.current_token().type == TokenType.LPAREN:
+                                expr = self.parse_call(expr, t_args)
+                                continue
+                        self.pos = saved_pos
+                    except SyntaxError:
+                        self.pos = saved_pos
 
             elif self.current_token().type == TokenType.LBRACKET:
                 self.advance()

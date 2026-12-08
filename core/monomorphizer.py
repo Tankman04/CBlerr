@@ -1,6 +1,6 @@
 import pickle
 from typing import Any
-from core.flux_ast import Program, FunctionDef, StructDef, Call
+from core.flux_ast import Program, FunctionDef, StructDef, Call, Variable
 
 def _fast_deepcopy(obj):
     return pickle.loads(pickle.dumps(obj, -1))
@@ -45,9 +45,24 @@ def collect_placeholders_from_type(t: Any, acc: list[str]):
             collect_placeholders_from_type(t.base_type, acc)
 
 def collect_placeholders_from_func(f: FunctionDef) -> list[str]:
+    explicit = getattr(f, 'type_params', None)
+    if explicit:
+        return list(explicit)
     acc: list[str] = []
-    for _, ptype in f.params: collect_placeholders_from_type(ptype, acc)
+    for _, ptype in (f.params or []): collect_placeholders_from_type(ptype, acc)
     if f.return_type is not None: collect_placeholders_from_type(f.return_type, acc)
+    return acc
+
+def collect_placeholders_from_struct(s: Any) -> list[str]:
+    if s.__class__.__name__ == 'EnumDef':
+        return []
+    explicit = getattr(s, 'type_params', None)
+    if explicit:
+        return list(explicit)
+    acc: list[str] = []
+    fields = s.fields if isinstance(s.fields, list) else s.fields.items()
+    for _, ftype in fields:
+        collect_placeholders_from_type(ftype, acc)
     return acc
 
 def resolve_type(t: Any, mapping: dict) -> Any:
@@ -67,7 +82,10 @@ def resolve_type(t: Any, mapping: dict) -> Any:
     cname = t.__class__.__name__
     if cname == 'GenericType':
         from core.flux_ast import GenericType
-        return GenericType(t.name, [resolve_type(a, mapping) for a in t.args])
+        new_name = mapping.get(t.name, t.name)
+        if not isinstance(new_name, str):
+            new_name = type_to_str(new_name)
+        return GenericType(new_name, [resolve_type(a, mapping) for a in t.args])
     if cname == 'PointerType':
         from core.flux_ast import PointerType
         return PointerType(resolve_type(t.base_type, mapping))
@@ -80,8 +98,11 @@ def replace_types_in_node(node: Any, mapping: dict) -> None:
         return
 
     if hasattr(node, '__dict__'):
+        cname = node.__class__.__name__
         for k, v in vars(node).items():
             if k in ('var_type', 'return_type', 'target_type', 'array_type') and v is not None:
+                setattr(node, k, resolve_type(v, mapping))
+            elif cname == 'SizeOf' and k == 'target' and v is not None:
                 setattr(node, k, resolve_type(v, mapping))
             elif k == 'type_args' and v is not None:
                 setattr(node, k, [resolve_type(a, mapping) for a in v])
@@ -92,52 +113,74 @@ def monomorphize(program: Program) -> Program:
     prog = _fast_deepcopy(program)
 
     func_map = {f.name: f for f in prog.functions}
-    struct_map = {s.name: s for s in prog.structs}
+    struct_map = {s.name: s for s in prog.structs if s.__class__.__name__ != 'EnumDef'}
+    template_funcs = {f.name for f in prog.functions if collect_placeholders_from_func(f)}
+    template_structs = {s.name for s in prog.structs if collect_placeholders_from_struct(s)}
 
     def clone_and_instantiate_function(orig_name: str, type_args: list[Any]) -> str | None:
         orig = func_map.get(orig_name)
         if not orig: return None
 
+        resolved_args = [visit_type(a) for a in type_args]
         placeholders = collect_placeholders_from_func(orig)
-        mapping = {ph: type_to_str(type_args[i]) for i, ph in enumerate(placeholders) if i < len(type_args)}
+        mapping = {ph: resolved_args[i] for i, ph in enumerate(placeholders) if i < len(resolved_args)}
 
-        mangled_suffix = '__'.join(stringify_type(t) for t in type_args)
+        mangled_suffix = '__'.join(stringify_type(t) for t in resolved_args)
         mangled_name = f"{orig.name}__{mangled_suffix}"
         
         if mangled_name in func_map: return mangled_name
 
         new_def = _fast_deepcopy(orig)
         new_def.name = mangled_name
-        new_def.params = [(pname, resolve_type(ptype, mapping)) for pname, ptype in new_def.params]
-        new_def.return_type = resolve_type(new_def.return_type, mapping)
+        if hasattr(new_def, 'type_params'):
+            setattr(new_def, 'type_params', [])
+        new_def.params = [(pname, visit_type(resolve_type(ptype, mapping))) for pname, ptype in (new_def.params or [])]
+        new_def.return_type = visit_type(resolve_type(new_def.return_type, mapping))
 
-        for stmt in new_def.body: replace_types_in_node(stmt, mapping)
-        
+        func_map[mangled_name] = new_def
+        for stmt in new_def.body:
+            replace_types_in_node(stmt, mapping)
+        new_def.body = [visit(s) for s in new_def.body]
+
         prog.functions.append(new_def)
-        func_map[mangled_name] = new_def 
         return mangled_name
 
     def clone_and_instantiate_struct(orig_name: str, type_args: list[Any]) -> str | None:
         orig = struct_map.get(orig_name)
         if not orig: return None
 
-        placeholders: list[str] = []
-        for _, ftype in (orig.fields if isinstance(orig.fields, list) else orig.fields.items()):
-            collect_placeholders_from_type(ftype, placeholders)
-
-        mapping = {ph: type_to_str(type_args[i]) for i, ph in enumerate(placeholders) if i < len(type_args)}
-        mangled_suffix = '__'.join(stringify_type(t) for t in type_args)
+        resolved_args = [visit_type(a) for a in type_args]
+        placeholders = collect_placeholders_from_struct(orig)
+        mapping = {ph: resolved_args[i] for i, ph in enumerate(placeholders) if i < len(resolved_args)}
+        mangled_suffix = '__'.join(stringify_type(t) for t in resolved_args)
         mangled_name = f"{orig.name}__{mangled_suffix}"
         
         if mangled_name in struct_map: return mangled_name
 
         new_def = _fast_deepcopy(orig)
         new_def.name = mangled_name
-        new_def.fields = [(fname, resolve_type(ftype, mapping)) for fname, ftype in new_def.fields]
+        if hasattr(new_def, 'type_params'):
+            setattr(new_def, 'type_params', [])
+        fields = new_def.fields if isinstance(new_def.fields, list) else list(new_def.fields.items())
+        struct_map[mangled_name] = new_def
+        new_def.fields = [(fname, visit_type(resolve_type(ftype, mapping))) for fname, ftype in fields]
         
         prog.structs.append(new_def)
-        struct_map[mangled_name] = new_def
         return mangled_name
+
+    def visit_type(t: Any) -> Any:
+        if t is None: return None
+        cname = t.__class__.__name__
+        if cname == 'GenericType':
+            mangled = clone_and_instantiate_struct(t.name, t.args)
+            return mangled if mangled else type_to_str(t)
+        if cname == 'PointerType':
+            inner = visit_type(t.base_type)
+            if isinstance(inner, str):
+                return f"*{inner}"
+            t.base_type = inner
+            return t
+        return t
 
     def visit(node: Any):
         if node is None: return None
@@ -148,16 +191,22 @@ def monomorphize(program: Program) -> Program:
         cname = node.__class__.__name__
 
         if cname == 'Call':
-            node.args = [visit(a) for a in node.args]
-            if node.type_args and isinstance(node.func_name, str):
-                mangled = clone_and_instantiate_function(node.func_name, node.type_args)
-                if mangled: node.func_name = mangled
+            node.args = [visit(a) for a in (node.args or [])]
+            fname = node.func_name if isinstance(node.func_name, str) else getattr(node.func_name, 'name', None)
+            if node.type_args and fname:
+                mangled = clone_and_instantiate_function(fname, node.type_args)
+                if mangled:
+                    if isinstance(node.func_name, str):
+                        node.func_name = mangled
+                    else:
+                        node.func_name = Variable(mangled, line=getattr(node.func_name, 'line', 0))
                 node.type_args = None
+            else:
+                node.func_name = visit(node.func_name)
             return node
 
-        if cname == 'GenericType':
-            mangled = clone_and_instantiate_struct(node.name, node.args)
-            return mangled if mangled else type_to_str(node)
+        if cname in ('GenericType', 'PointerType'):
+            return visit_type(node)
 
         if hasattr(node, '__dict__'):
             for k, v in vars(node).items():
@@ -167,8 +216,22 @@ def monomorphize(program: Program) -> Program:
                     setattr(node, k, visit(v))
         return node
 
-    for f in list(prog.functions): f.body = [visit(s) for s in f.body]
+    for f in list(prog.functions):
+        if f.name in template_funcs:
+            continue
+        if f.params:
+            f.params = [(pname, visit_type(ptype)) for pname, ptype in f.params]
+        f.return_type = visit_type(f.return_type)
+        f.body = [visit(s) for s in f.body]
+
     prog.global_vars = [visit(g) for g in prog.global_vars]
-    prog.structs = [visit(s) for s in prog.structs]
+    for s in list(prog.structs):
+        if s.name in template_structs or s.__class__.__name__ == 'EnumDef':
+            continue
+        fields = s.fields if isinstance(s.fields, list) else list(s.fields.items())
+        s.fields = [(fname, visit_type(ftype)) for fname, ftype in fields]
+
+    prog.functions = [f for f in prog.functions if f.name not in template_funcs]
+    prog.structs = [s for s in prog.structs if s.name not in template_structs]
 
     return prog

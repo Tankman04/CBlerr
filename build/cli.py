@@ -109,7 +109,14 @@ def main():
         if closest_path:
             closest_name = Path(closest_path).name
             print(f"\n\033[1;33m[Oops!] The file '{input_path}' doesn't seem to exist.\033[0m")
-            ans = input(f"\033[1;36mDo you want to compile \"{closest_name}\" or exit the CCC program? [y/N]: \033[0m").strip().lower()
+            if not (hasattr(sys.stdin, 'isatty') and sys.stdin.isatty()):
+                print(f"\033[1;36mDid you mean \"{closest_name}\"?\033[0m")
+                print("Exiting...")
+                sys.exit(1)
+            try:
+                ans = input(f"\033[1;36mDo you want to compile \"{closest_name}\" or exit the CCC program? [y/N]: \033[0m").strip().lower()
+            except EOFError:
+                ans = 'n'
             if ans in ('y', 'yes'):
                 input_path = closest_path
             else:
